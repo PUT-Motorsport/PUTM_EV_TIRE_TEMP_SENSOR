@@ -1,7 +1,8 @@
 {
   "cmake.cmakePath": "cube-cmake",
   "cmake.configureArgs": [
-    "-DCMAKE_COMMAND=cube-cmake"
+    "-DCMAKE_COMMAND=cube-cmake",
+    "-DPython3_EXECUTABLE=${workspaceFolder}/.venv/bin/python"
   ],
   "cmake.preferredGenerators": [
     "Ninja"

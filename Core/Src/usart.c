@@ -54,6 +54,12 @@ void MX_USART5_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART5_Init 2 */
+  /* PCB v3: zlacze STDC14 J3 ma pin13 (T_VCP_RX) -> PB0 i pin14 (T_VCP_TX) -> PB1,
+     a na PB0/PB1 USART5 ma TX/RX odwrotnie. Zamieniamy TX<->RX sprzetowo w USART
+     (bit SWAP), zeby VCP ST-Linka widzial dane. */
+  __HAL_UART_DISABLE(&huart5);
+  SET_BIT(huart5.Instance->CR2, USART_CR2_SWAP);
+  __HAL_UART_ENABLE(&huart5);
 
   /* USER CODE END USART5_Init 2 */
 
