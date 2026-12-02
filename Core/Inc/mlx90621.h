@@ -20,6 +20,7 @@ extern "C" {
 #define MLX_IDX_PTAT      64
 #define MLX_IDX_CP        65
 
+#define MLX_EEPROM_SIZE   256
 #define MLX_EEPROM_ADDR   0x50
 #define MLX_RAM_ADDR      0x60
 
@@ -53,7 +54,7 @@ typedef struct {
 
 typedef struct {
     I2C_HandleTypeDef *hi2c;
-    uint8_t      ee[256];
+    uint8_t      ee[MLX_EEPROM_SIZE];
     mlx_params_t p;
     uint16_t     cfg;
     uint16_t     trim;

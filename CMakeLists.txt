@@ -52,7 +52,10 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     ${PROJECT_SOURCE_DIR}/Core/Src/diag.c
+    ${PROJECT_SOURCE_DIR}/Core/Src/mcu_monitor.c
     ${PROJECT_SOURCE_DIR}/Core/Src/mlx90621.c
+    ${PROJECT_SOURCE_DIR}/Core/Src/tts_can.cpp
+    ${PROJECT_SOURCE_DIR}/Core/Src/tts_zones.c
  
 )
 

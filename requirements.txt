@@ -1,0 +1,16 @@
+# Python dla projektu PUTM EV Tire Temp Sensor
+#   python -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt     (Windows)
+#   .venv/bin/python -m pip install -r requirements.txt             (Linux)
+#
+# UWAGA: pakiet "serial" (bez "py") to inna biblioteka o tej samej nazwie importu.
+# Jesli jest zainstalowany, tools/tts_check.py nie dziala: pip uninstall serial
+
+# Build: generowanie kodu C z plikow DBC (PUTM_EV_CAN_LIBRARY, wolane przez CMake)
+cantools>=39.0
+
+# tools/tts_check.py - test plytki po UART (ST-Link VCP)
+pyserial>=3.5
+
+# Opcjonalnie: podsluch / test magistrali CAN z PC (np. Kvaser U100)
+python-can>=4.3

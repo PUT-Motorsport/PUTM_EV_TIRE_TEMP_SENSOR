@@ -243,14 +243,27 @@ def run_check(b, args):
     tmcu = float(m.group(1)) if m else float("nan")
     r.add(-20 < tmcu < 85, "Temperatura MCU sensowna", f"{tmcu:.1f} C")
     r.add("flaga POR OK" in txt, "MLX bez brown-outu (flaga POR)")
+    m = re.search(r"tryb ([\w-]+)", txt)
+    mode = m.group(1) if m else "NORMAL"   # starszy firmware nie podaje trybu
+    loopback = mode.endswith("LOOPBACK")
     m = re.search(r"stan ([\w-]+).*?TEC (\d+), REC (\d+), ostatni blad ([\w ]+?),", txt)
     if m:
         state, tec, rec, lec = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4)
         hint = "" if args.can else " (bez drugiego wezla to normalne; --can = wymagaj)"
         r.add(state == "ERROR-ACTIVE", "CAN w stanie ERROR-ACTIVE", f"{state}, TEC {tec} REC {rec}{hint}",
               warn=not args.can)
-        r.add(tec == 0 and lec != "ACK", "CAN: ramki potwierdzane (ACK) przez inny wezel",
-              f"TEC {tec}, ostatni blad: {lec}{hint}", warn=not args.can)
+        if loopback:
+            # Kontroler ignoruje brak ACK i odbiera wlasne ramki, wiec TEC/ACK nic nie mowia o magistrali.
+            m = re.search(r"potwierdzone (\d+), odebrane (\d+)", txt)
+            sent, got = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+            # ostatnia ramka moze byc jeszcze w drodze
+            r.add(sent > 0 and abs(sent - got) <= 1, f"CAN {mode}: kontroler odbiera wlasne ramki",
+                  f"wyslane {sent}, odebrane {got}")
+            r.add(False, "CAN: ACK od innego wezla", f"w trybie {mode} nie da sie tego sprawdzic",
+                  warn=not args.can)
+        else:
+            r.add(tec == 0 and lec != "ACK", "CAN: ramki potwierdzane (ACK) przez inny wezel",
+                  f"TEC {tec}, ostatni blad: {lec}{hint}", warn=not args.can)
     else:
         r.add(False, "Raport CAN w komendzie d", "nie znalazlem linii stanu")
 
@@ -267,8 +280,11 @@ def run_check(b, args):
     zref = ref_zones(x["to"])
     zd = max(abs(a - b2) for a, b2 in zip(zref, x["zones"]))
     r.add(zd < 0.02, "Strefy (mediana + filtr zimnych pikseli) zgodne", f"max diff {zd:.3f} C")
-    cref = [can_byte(z) for z in x["zones"]]
-    r.add(cref == x["canb"], "Bajty CAN = zaokraglone strefy", f"{x['canb']}")
+    # strefy przychodza z dokladnoscia 0.01 C, wiec wartosc wypisana jako x.50
+    # mogla byc w firmware x.497 albo x.503 - wtedy dopuszczamy oba bajty
+    can_ok = all(c == can_byte(z) or (not math.isnan(z) and c in (can_byte(z - 0.005), can_byte(z + 0.005)))
+                 for z, c in zip(x["zones"], x["canb"]))
+    r.add(can_ok, "Bajty CAN = zaokraglone strefy", f"{x['canb']}")
     r.add(-20 < x["ta"] < 85, "Ta (temp. czujnika) sensowna", f"{x['ta']:.1f} C")
     valid = [t for t in x["to"] if not math.isnan(t)]
     if valid:
@@ -296,7 +312,8 @@ def run_check(b, args):
     r.add(max(h["cyc"] for h in hb) < PERIOD_MS // 2, "Czas obliczen < 50% okresu", f"max {max(h['cyc'] for h in hb)} ms")
     noise = max(statistics.pstdev([h["zones"][z] for h in hb]) for z in range(8))
     r.add(noise < 0.5, "Szum stref (odch. std.) < 0.5 C przy statycznej scenie", f"max {noise:.2f} C", warn=True)
-    r.add(all(h["can_ok"] for h in hb), "CAN Send() przyjmuje ramki do kolejki", "nie oznacza, ze ktos je odebral - patrz ACK wyzej")
+    r.add(all(h["can_ok"] for h in hb), "CAN Send() przyjmuje ramki do kolejki",
+          "bez ACK retransmisja zapelnia TX FIFO - patrz ACK wyzej", warn=not args.can)
 
     if args.warm:
         print("\n== Reakcja na cieplo ==")

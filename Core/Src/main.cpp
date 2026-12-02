@@ -27,9 +27,6 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "PUTM_EV_CAN_LIBRARY/include/can_driver.hpp"
-#include "PUTM_EV_CAN_LIBRARY/database/generated/PUTM_CAN_M.h"
-
 #include <math.h>
 /* USER CODE END Includes */
 
@@ -40,8 +37,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define ZONE_COLD_REJECT_C   10.0f   /* drop pixels colder than zone median - 10 C */
-#define CAN_ERROR_VALUE      255
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -64,71 +60,28 @@ void SystemClock_Config(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
-static void sort_floats(float *a, int n)
+static void read_sensor(void)
 {
-    for (int i = 1; i < n; i++) {
-        float v = a[i];
-        int j = i - 1;
-        for (; j >= 0 && a[j] > v; j--) a[j + 1] = a[j];
-        a[j + 1] = v;
-    }
-}
-
-static float median_sorted(const float *a, int n)
-{
-    if (n <= 0) return NAN;
-    return (n % 2) ? a[n / 2] : 0.5f * (a[n / 2 - 1] + a[n / 2]);
-}
-
-/* 16 columns -> 8 zones of 2 columns x 4 rows. Median, drop pixels much
-   colder than it (background / tyre edge), median again. NaN pixels are
-   skipped; a zone with no valid pixel is NaN. */
-extern "C" void Tts_ProcessZones(const float *to, float *zones)
-{
-    for (int z = 0; z < TTS_ZONES; z++) {
-        float px[2 * MLX_ROWS];
-        int n = 0;
-        for (int col = 2 * z; col < 2 * z + 2; col++) {
-            for (int row = 0; row < MLX_ROWS; row++) {
-                float t = to[MLX_Index(row, col)];
-                if (!isnan(t)) px[n++] = t;
-            }
-        }
-        sort_floats(px, n);
-        const float limit = median_sorted(px, n) - ZONE_COLD_REJECT_C;
-
-        int first_warm = 0;
-        while (first_warm < n && px[first_warm] < limit) first_warm++;
-        zones[z] = median_sorted(px + first_warm, n - first_warm);
-    }
-}
-
-/* 0..254 C, 255 = no valid measurement */
-static uint8_t to_can_byte(float t)
-{
-    if (isnan(t)) return CAN_ERROR_VALUE;
-    if (t <= 0.0f) return 0;
-    if (t >= 254.0f) return 254;
-    return (uint8_t)(t + 0.5f);
-}
-
-static void measure(void)
-{
-    const uint32_t reinits = tts.mlx.stats.reinits;
+    const uint32_t reinits_before = tts.mlx.stats.reinits;
 
     tts.sensor_status = MLX_Update(&tts.mlx, &hi2c2);
-    if (tts.mlx.stats.reinits != reinits) {
+
+    if (tts.mlx.stats.reinits != reinits_before) {
         Diag_Printf("[INFO] MLX re-init #%lu: %s\r\n",
                     (unsigned long)tts.mlx.stats.reinits, MLX_StatusStr(tts.sensor_status));
     }
+}
 
+static void update_zones(void)
+{
     if (tts.sensor_status == MLX_OK) {
         Tts_ProcessZones(tts.mlx.to, tts.zones);
     } else {
         for (int z = 0; z < TTS_ZONES; z++) tts.zones[z] = NAN;
     }
+
     for (int z = 0; z < TTS_ZONES; z++) {
-        tts.zone_bytes[z] = to_can_byte(tts.zones[z]);
+        tts.zone_bytes[z] = Tts_ZoneToCanByte(tts.zones[z]);
     }
 }
 
@@ -152,6 +105,7 @@ static void wait_next_cycle(uint32_t *next_tick)
   */
 int main(void)
 {
+
   /* USER CODE BEGIN 1 */
 
   /* USER CODE END 1 */
@@ -181,12 +135,9 @@ int main(void)
   MX_USART5_UART_Init();
   /* USER CODE BEGIN 2 */
   tts.sensor_status = MLX_ERR_I2C;
-  tts.can_id = PUTM_CAN_M_TIRE_TEMP_RR_FRAME_ID;
   Diag_Boot();
 
-  putm_ev_can::CanDriver can_m;
-  if (!can_m.Init(&hfdcan1)) {
-    // Blad inicjalizacji (np. zablokowany sprzet)
+  if (!TtsCan_Init()) {
     Diag_Printf("[FAIL] CAN driver init\r\n");
     Error_Handler();
   }
@@ -203,25 +154,13 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    const uint32_t t0 = HAL_GetTick();
-    measure();
+    const uint32_t cycle_start = HAL_GetTick();
 
-    PUTM_CAN_M_tire_temp_rr_t tire_temp_msg =
-    {
-        .tire_temp_rr_1 = tts.zone_bytes[0],
-        .tire_temp_rr_2 = tts.zone_bytes[1],
-        .tire_temp_rr_3 = tts.zone_bytes[2],
-        .tire_temp_rr_4 = tts.zone_bytes[3],
-        .tire_temp_rr_5 = tts.zone_bytes[4],
-        .tire_temp_rr_6 = tts.zone_bytes[5],
-        .tire_temp_rr_7 = tts.zone_bytes[6],
-        .tire_temp_rr_8 = tts.zone_bytes[7],
-    };
+    read_sensor();
+    update_zones();
+    TtsCan_SendZones(tts.zone_bytes);
 
-    tts.can_last_ok = can_m.Send(PUTM_CAN_M_TIRE_TEMP_RR_FRAME_ID, tire_temp_msg);
-    if (tts.can_last_ok) tts.can_tx_ok++; else tts.can_tx_fail++;
-
-    tts.cycle_ms = HAL_GetTick() - t0;
+    tts.cycle_ms = HAL_GetTick() - cycle_start;
     Diag_AfterCycle();
     tts.cycle_cnt++;
 

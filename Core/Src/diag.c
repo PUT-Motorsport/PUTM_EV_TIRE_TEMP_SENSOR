@@ -2,12 +2,8 @@
  * UART diagnostics of the Tire Temp Sensor.
  *
  * USART5 on PB0/PB1 (TX/RX swapped in usart.c), ST-Link VCP, 115200 8N1.
- * Reads application state from `tts` (main.h). Single-character commands:
- *
- *   p  ping              d  board status report     t  sensor self-test
- *   i  MCU info          a  auto report every 10 s  f  4x16 temperature table
- *   s  I2C scan          c  sensor registers        x  machine dump (tools/tts_check.py)
- *   r  sensor re-init    q/n heartbeat off/on       v/w frame stream on/off
+ * Reads application state from `tts` (main.h). Commands are single characters,
+ * listed in the `commands` table at the bottom of this file.
  *
  * The output format is parsed by tools/tts_check.py - keep them in sync.
  */
@@ -15,7 +11,7 @@
 #include "usart.h"
 #include "i2c.h"
 #include "fdcan.h"
-#include "stm32g0xx_ll_adc.h"   /* VREFINT / temperature sensor calibration addresses */
+#include "mcu_monitor.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -23,14 +19,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STATUS_PERIOD_MS  10000U
-#define RX_BUF_SIZE       64U     /* power of two */
+#define AUTO_REPORT_PERIOD_MS  10000U
+#define RX_BUF_SIZE            64U     /* power of two */
+#define TEMP_TEXT_SIZE         12      /* buffer size for fmt_temp() */
+
+#define ARRAY_SIZE(a)  (sizeof(a) / sizeof((a)[0]))
 
 static uint32_t reset_flags;
-static int heartbeat_on = 1;
-static int stream_on = 0;
-static int status_auto = 1;
-static uint32_t next_status;
+static uint32_t next_auto_report;
+static int heartbeat_enabled = 1;
+static int stream_enabled = 0;
+static int auto_report_enabled = 1;
 
 /* ------------------------------------------------------------------ */
 /* Output                                                              */
@@ -58,7 +57,7 @@ void Diag_Panic(const char *msg)
 {
     if (!uart_ready()) return;
     const char *parts[] = { "\r\n!!! ", msg, "\r\n" };
-    for (int i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < ARRAY_SIZE(parts); i++) {
         for (const char *s = parts[i]; *s; s++) {
             for (uint32_t guard = 100000; !(USART5->ISR & USART_ISR_TXE_TXFNF) && guard; guard--) {}
             USART5->TDR = (uint8_t)*s;
@@ -66,15 +65,15 @@ void Diag_Panic(const char *msg)
     }
 }
 
-/* "-12.3" - nano.specs printf has no float support. buf >= 12 bytes. */
-static const char *fmt_t(float t, char *buf)
+/* "-12.3" - nano.specs printf has no float support. */
+static const char *fmt_temp(float t, char *buf)
 {
     if (isnan(t)) return strcpy(buf, "nan");
     if (isinf(t)) return strcpy(buf, t > 0 ? "+inf" : "-inf");
     if (t > 99999.0f) t = 99999.0f;
     if (t < -99999.0f) t = -99999.0f;
     int x = (int)lroundf(t * 10.0f);
-    snprintf(buf, 12, "%s%u.%u", x < 0 ? "-" : "", (unsigned)abs(x) / 10 % 100000u, (unsigned)abs(x) % 10);
+    snprintf(buf, TEMP_TEXT_SIZE, "%s%u.%u", x < 0 ? "-" : "", (unsigned)abs(x) / 10 % 100000u, (unsigned)abs(x) % 10);
     return buf;
 }
 
@@ -134,73 +133,6 @@ static int rx_get(uint8_t *c)
 }
 
 /* ------------------------------------------------------------------ */
-/* Supply voltage and MCU temperature via the internal ADC.            */
-/* Registers directly - the ADC is not configured in the .ioc.         */
-/* ------------------------------------------------------------------ */
-
-#define ADC_CH_TEMP     12U
-#define ADC_CH_VREFINT  13U
-
-static int adc_ready;
-
-static int wait_flag(volatile uint32_t *reg, uint32_t mask, int set)
-{
-    uint32_t t0 = HAL_GetTick();
-    while (((*reg & mask) != 0) != set) {
-        if (HAL_GetTick() - t0 > 5U) return 0;
-    }
-    return 1;
-}
-
-static void adc_init(void)
-{
-    __HAL_RCC_ADC_CLK_ENABLE();
-    ADC1->CR = 0;
-    ADC1->CFGR2 = ADC_CFGR2_CKMODE_0;             /* PCLK / 2 */
-    ADC1->CR |= ADC_CR_ADVREGEN;
-    HAL_Delay(1);
-    ADC1->CR |= ADC_CR_ADCAL;
-    if (!wait_flag(&ADC1->CR, ADC_CR_ADCAL, 0)) return;
-    ADC1->SMPR = 7U;                              /* 160.5 cycles, temp sensor needs >= 5 us */
-    ADC1_COMMON->CCR |= ADC_CCR_TSEN | ADC_CCR_VREFEN;
-    HAL_Delay(1);
-    ADC1->ISR = ADC_ISR_ADRDY;
-    ADC1->CR |= ADC_CR_ADEN;
-    adc_ready = wait_flag(&ADC1->ISR, ADC_ISR_ADRDY, 1);
-}
-
-static int adc_read_avg(uint32_t channel, uint32_t *out)
-{
-    uint32_t sum = 0;
-    ADC1->ISR = ADC_ISR_CCRDY;
-    ADC1->CHSELR = 1UL << channel;
-    if (!wait_flag(&ADC1->ISR, ADC_ISR_CCRDY, 1)) return 0;
-    for (int i = 0; i < 8; i++) {
-        ADC1->CR |= ADC_CR_ADSTART;
-        if (!wait_flag(&ADC1->ISR, ADC_ISR_EOC, 1)) return 0;
-        sum += ADC1->DR;
-    }
-    *out = sum / 8U;
-    return 1;
-}
-
-static int measure_supply(uint32_t *vdd_mv, float *mcu_temp)
-{
-    uint32_t vref, ts;
-    if (!adc_ready || !adc_read_avg(ADC_CH_VREFINT, &vref) || !adc_read_avg(ADC_CH_TEMP, &ts) || vref == 0) {
-        return 0;
-    }
-    *vdd_mv = VREFINT_CAL_VREF * (uint32_t)*VREFINT_CAL_ADDR / vref;
-
-    /* the sensor was calibrated at VDDA = 3.0 V */
-    const float ts_3v0 = (float)ts * *vdd_mv / TEMPSENSOR_CAL_VREFANALOG;
-    const float cal1 = *TEMPSENSOR_CAL1_ADDR, cal2 = *TEMPSENSOR_CAL2_ADDR;
-    *mcu_temp = (ts_3v0 - cal1) * (TEMPSENSOR_CAL2_TEMP - TEMPSENSOR_CAL1_TEMP) / (cal2 - cal1)
-                + TEMPSENSOR_CAL1_TEMP;
-    return 1;
-}
-
-/* ------------------------------------------------------------------ */
 /* Banner and I2C scan                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -213,7 +145,7 @@ static void print_reset_cause(void)
         { RCC_CSR_OBLRSTF,  "OPTIONBYTE" },
     };
     Diag_Printf("Reset  :");
-    for (unsigned i = 0; i < sizeof(causes) / sizeof(causes[0]); i++) {
+    for (unsigned i = 0; i < ARRAY_SIZE(causes); i++) {
         if (reset_flags & causes[i].flag) Diag_Printf(" %s", causes[i].name);
     }
     Diag_Printf("\r\n");
@@ -255,27 +187,30 @@ static void i2c_scan(void)
 
 static void print_heartbeat(void)
 {
-    char tb[12];
+    char text[TEMP_TEXT_SIZE];
+    const tts_can_status_t *can = TtsCan_Status();
+
     Diag_Printf("#%lu t=%lu sens=%s Ta=%s bad=%u zones=", tts.cycle_cnt, HAL_GetTick(),
-                MLX_StatusStr(tts.sensor_status), fmt_t(tts.mlx.ta, tb), tts.mlx.bad_pixels);
+                MLX_StatusStr(tts.sensor_status), fmt_temp(tts.mlx.ta, text), tts.mlx.bad_pixels);
     for (int z = 0; z < TTS_ZONES; z++) {
-        Diag_Printf("%s%s", fmt_t(tts.zones[z], tb), z < TTS_ZONES - 1 ? "," : "");
+        Diag_Printf("%s%s", fmt_temp(tts.zones[z], text), z < TTS_ZONES - 1 ? "," : "");
     }
-    Diag_Printf(" CAN=%s(ok %lu fail %lu) cyc=%lums\r\n", tts.can_last_ok ? "ok" : "FAIL",
-                tts.can_tx_ok, tts.can_tx_fail, tts.cycle_ms);
+    Diag_Printf(" CAN=%s(ok %lu fail %lu) cyc=%lums\r\n", can->last_ok ? "ok" : "FAIL",
+                can->tx_ok, can->tx_fail, tts.cycle_ms);
 }
 
 static void print_frame_table(void)
 {
-    char tb[12];
-    Diag_Printf("Ta=%s C, To [C] (wiersz x kolumna 0..15):\r\n", fmt_t(tts.mlx.ta, tb));
+    char text[TEMP_TEXT_SIZE];
+
+    Diag_Printf("Ta=%s C, To [C] (wiersz x kolumna 0..15):\r\n", fmt_temp(tts.mlx.ta, text));
     for (int r = 0; r < MLX_ROWS; r++) {
         Diag_Printf("  r%d:", r);
-        for (int c = 0; c < MLX_COLS; c++) Diag_Printf(" %5s", fmt_t(tts.mlx.to[MLX_Index(r, c)], tb));
+        for (int c = 0; c < MLX_COLS; c++) Diag_Printf(" %5s", fmt_temp(tts.mlx.to[MLX_Index(r, c)], text));
         Diag_Printf("\r\n");
     }
     Diag_Printf("  zones:");
-    for (int z = 0; z < TTS_ZONES; z++) Diag_Printf("  %5s  ", fmt_t(tts.zones[z], tb));
+    for (int z = 0; z < TTS_ZONES; z++) Diag_Printf("  %5s  ", fmt_temp(tts.zones[z], text));
     Diag_Printf("\r\n");
 }
 
@@ -297,7 +232,7 @@ static void print_export(void)
                 m->stats.i2c_errors, m->stats.reinits);
     Diag_Printf("CFG,%04X,%04X,%u\r\n", m->cfg, m->trim, m->resolution);
     Diag_Printf("EE,");
-    for (int i = 0; i < 256; i++) Diag_Printf("%02X", m->ee[i]);
+    for (int i = 0; i < MLX_EEPROM_SIZE; i++) Diag_Printf("%02X", m->ee[i]);
     Diag_Printf("\r\nRAW");
     for (int i = 0; i < MLX_FRAME_WORDS; i++) Diag_Printf(",%04X", m->frame[i]);
     Diag_Printf("\r\n");
@@ -333,13 +268,13 @@ static void status_mcu(void)
 {
     uint32_t vdd;
     float temp;
-    char tb[12];
+    char text[TEMP_TEXT_SIZE];
 
-    if (measure_supply(&vdd, &temp)) {
+    if (McuMonitor_Read(&vdd, &temp)) {
         Diag_Printf("MCU    : VDD %lu.%02lu V %s, temp. MCU %s C, SYSCLK %lu MHz (HSI)\r\n",
                     vdd / 1000, vdd % 1000 / 10,
                     (vdd >= 3135 && vdd <= 3465) ? "[ok]" : "[POZA 3.3V +-5%]",
-                    fmt_t(temp, tb), HAL_RCC_GetSysClockFreq() / 1000000);
+                    fmt_temp(temp, text), HAL_RCC_GetSysClockFreq() / 1000000);
     } else {
         Diag_Printf("MCU    : ADC nie odpowiada (brak pomiaru VDD/temp)\r\n");
     }
@@ -349,7 +284,7 @@ static void status_mcu(void)
 static void status_sensor(void)
 {
     mlx_t *m = &tts.mlx;
-    char a[12], b[12], c[12];
+    char min_text[TEMP_TEXT_SIZE], avg_text[TEMP_TEXT_SIZE], max_text[TEMP_TEXT_SIZE];
     uint16_t cfg = 0, trim = 0;
     mlx_status_t cfg_st = MLX_ReadConfig(m, &cfg);
     mlx_status_t trim_st = MLX_ReadTrim(m, &trim);
@@ -362,42 +297,55 @@ static void status_sensor(void)
                 (cfg & MLX_CFG_POR_FLAG) ? "OK" : "SKASOWANA (brown-out!)",
                 lroundf(m->p.emissivity * 1000.0f));
     Diag_Printf("         Ta %s C, PTAT %u, CP %d, zle piksele %u/64\r\n",
-                fmt_t(m->ta, a), m->frame[MLX_IDX_PTAT], (int16_t)m->frame[MLX_IDX_CP], m->bad_pixels);
+                fmt_temp(m->ta, avg_text), m->frame[MLX_IDX_PTAT], (int16_t)m->frame[MLX_IDX_CP], m->bad_pixels);
 
     pixel_stats_t s = pixel_stats(m->to);
     if (s.hottest >= 0) {
         Diag_Printf("         To min %s / sr %s / max %s C (max w r%d k%d)\r\n",
-                    fmt_t(s.min, a), fmt_t(s.avg, b), fmt_t(s.max, c),
+                    fmt_temp(s.min, min_text), fmt_temp(s.avg, avg_text), fmt_temp(s.max, max_text),
                     s.hottest % MLX_ROWS, s.hottest / MLX_ROWS);
     }
     Diag_Printf("I2C2   : bledy %lu, re-init czujnika %lu, ostatni kod bledu 0x%lX, klatki OK %lu\r\n",
                 m->stats.i2c_errors, m->stats.reinits, m->stats.last_hal_error, m->stats.frames_ok);
 }
 
-/* Read-only view of the CAN controller - the CAN code itself is untouched. */
+/* Decoded from the registers, so it shows what the controller really does. */
+static const char *can_mode_name(void)
+{
+    const uint32_t cccr = hfdcan1.Instance->CCCR;
+    const int monitoring = (cccr & FDCAN_CCCR_MON) != 0;
+
+    if ((cccr & FDCAN_CCCR_TEST) && (hfdcan1.Instance->TEST & FDCAN_TEST_LBCK)) {
+        return monitoring ? "INTERNAL-LOOPBACK" : "EXTERNAL-LOOPBACK";
+    }
+    if (monitoring) return "BUS-MONITORING";
+    return (cccr & FDCAN_CCCR_ASM) ? "RESTRICTED" : "NORMAL";
+}
+
 static void status_can(void)
 {
-    static const char *lec_names[] = { "brak", "STUFF", "FORM", "ACK", "BIT1", "BIT0", "CRC", "bez zmian" };
-    char tb[12];
+    char text[TEMP_TEXT_SIZE];
+    const tts_can_status_t *can = TtsCan_Status();
     FDCAN_ProtocolStatusTypeDef ps;
     FDCAN_ErrorCountersTypeDef ec;
 
-    Diag_Printf("STREFY :");
-    for (int z = 0; z < TTS_ZONES; z++) Diag_Printf(" %s", fmt_t(tts.zones[z], tb));
-    Diag_Printf("\r\nCAN    : ID 0x%03X [", tts.can_id);
-    for (int z = 0; z < TTS_ZONES; z++) Diag_Printf("%u%s", tts.zone_bytes[z], z < TTS_ZONES - 1 ? " " : "");
-    Diag_Printf("], tx ok %lu fail %lu\r\n", tts.can_tx_ok, tts.can_tx_fail);
-
-    if (HAL_FDCAN_GetProtocolStatus(&hfdcan1, &ps) != HAL_OK ||
-        HAL_FDCAN_GetErrorCounters(&hfdcan1, &ec) != HAL_OK) {
-        return;
-    }
+    HAL_FDCAN_GetProtocolStatus(&hfdcan1, &ps);
+    HAL_FDCAN_GetErrorCounters(&hfdcan1, &ec);
     const char *state = ps.BusOff ? "BUS-OFF" : ps.ErrorPassive ? "ERROR-PASSIVE"
                       : ps.Warning ? "WARNING" : "ERROR-ACTIVE (ok)";
+
+    Diag_Printf("STREFY :");
+    for (int z = 0; z < TTS_ZONES; z++) Diag_Printf(" %s", fmt_temp(tts.zones[z], text));
+    Diag_Printf("\r\nCAN    : ID 0x%03X [", can->id);
+    for (int z = 0; z < TTS_ZONES; z++) Diag_Printf("%u%s", tts.zone_bytes[z], z < TTS_ZONES - 1 ? " " : "");
+    Diag_Printf("], tx ok %lu fail %lu\r\n", can->tx_ok, can->tx_fail);
     Diag_Printf("         stan %s, TEC %lu, REC %lu, ostatni blad %s, wolne TX FIFO %lu\r\n",
-                state, ec.TxErrorCnt, ec.RxErrorCnt, lec_names[ps.LastErrorCode & 7],
+                state, ec.TxErrorCnt, ec.RxErrorCnt, TtsCan_ErrorName(can->last_error),
                 HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1));
-    if (ps.LastErrorCode == FDCAN_PROTOCOL_ERROR_ACK) {
+    Diag_Printf("         tryb %s\r\n", can_mode_name());
+    Diag_Printf("         potwierdzone %lu, odebrane %lu, bus-off %lu\r\n",
+                can->tx_confirmed, can->rx_count, can->bus_off_count);
+    if (can->last_error == FDCAN_PROTOCOL_ERROR_ACK) {
         Diag_Printf("         (ACK = nikt nie potwierdza ramek: brak innego wezla/terminacji?)\r\n");
     }
 }
@@ -419,6 +367,7 @@ static void print_status(void)
 /* Self-test                                                           */
 /* ------------------------------------------------------------------ */
 
+/* Returns the number of failures (0 or 1), so results can be summed. */
 static int check(int ok, const char *name)
 {
     Diag_Printf("%s %s\r\n", ok ? "[ OK ]" : "[FAIL]", name);
@@ -428,7 +377,7 @@ static int check(int ok, const char *name)
 static void self_test(void)
 {
     mlx_t *m = &tts.mlx;
-    char a[12], b[12], c[12];
+    char min_text[TEMP_TEXT_SIZE], max_text[TEMP_TEXT_SIZE], avg_text[TEMP_TEXT_SIZE];
     int fails = 0;
 
     Diag_Printf("--- SELFTEST ---\r\n");
@@ -446,13 +395,14 @@ static void self_test(void)
     if (st == MLX_OK) st = MLX_Calculate(m);
     fails += check(st == MLX_OK && m->bad_pixels == 0, "MLX obliczenia: wszystkie 64 piksele w zakresie");
 
-    Diag_Printf("       Ta=%s C  PTAT=%u  CP=%d\r\n", fmt_t(m->ta, a),
+    Diag_Printf("       Ta=%s C  PTAT=%u  CP=%d\r\n", fmt_temp(m->ta, avg_text),
                 m->frame[MLX_IDX_PTAT], (int16_t)m->frame[MLX_IDX_CP]);
     fails += check(m->ta >= -20.0f && m->ta <= 85.0f, "Ta w zakresie -20..85 C");
 
     pixel_stats_t s = pixel_stats(m->to);
     if (s.hottest >= 0) {
-        Diag_Printf("       To min=%s max=%s srednia=%s C\r\n", fmt_t(s.min, a), fmt_t(s.max, b), fmt_t(s.avg, c));
+        Diag_Printf("       To min=%s max=%s srednia=%s C\r\n",
+                    fmt_temp(s.min, min_text), fmt_temp(s.max, max_text), fmt_temp(s.avg, avg_text));
     }
     if (st == MLX_OK) {
         float zones[TTS_ZONES];
@@ -470,24 +420,20 @@ static void self_test(void)
 /* Commands                                                            */
 /* ------------------------------------------------------------------ */
 
-static void print_help(void)
+static void set_flag(int *flag, int value, const char *name)
 {
-    Diag_Printf("Komendy:\r\n"
-                "  p  ping -> pong\r\n"
-                "  i  info o MCU (banner)\r\n"
-                "  s  skan I2C2\r\n"
-                "  d  raport stanu plytki (VDD, temp. MCU, czujnik, I2C, CAN)\r\n"
-                "  a  auto-raport stanu co 10 s wlacz/wylacz\r\n"
-                "  t  self-test czujnika\r\n");
-    Diag_Printf("  f  tabela 4x16 temperatur + strefy\r\n"
-                "  x  zrzut maszynowy dla tools/tts_check.py\r\n"
-                "  c  rejestry cfg/trim czujnika\r\n"
-                "  r  ponowny init czujnika\r\n"
-                "  q/n  heartbeat wylacz/wlacz\r\n"
-                "  v/w  strumien klatek wlacz/wylacz\r\n");
+    *flag = value;
+    Diag_Printf("%s %s\r\n", name, value ? "ON" : "OFF");
 }
 
-static void print_registers(void)
+static void cmd_ping(void)          { Diag_Printf("pong (uptime %lu ms)\r\n", HAL_GetTick()); }
+static void cmd_auto_report(void)   { set_flag(&auto_report_enabled, !auto_report_enabled, "auto-raport"); }
+static void cmd_heartbeat_off(void) { set_flag(&heartbeat_enabled, 0, "heartbeat"); }
+static void cmd_heartbeat_on(void)  { set_flag(&heartbeat_enabled, 1, "heartbeat"); }
+static void cmd_stream_on(void)     { set_flag(&stream_enabled, 1, "stream"); }
+static void cmd_stream_off(void)    { set_flag(&stream_enabled, 0, "stream"); }
+
+static void cmd_registers(void)
 {
     uint16_t cfg = 0, trim = 0;
     mlx_status_t cfg_st = MLX_ReadConfig(&tts.mlx, &cfg);
@@ -497,35 +443,56 @@ static void print_registers(void)
                 (cfg & MLX_CFG_POR_FLAG) ? 1 : 0, 15 + ((cfg >> 4) & 3), MLX_FramePeriodMs(cfg));
 }
 
-static void set_flag(int *flag, int value, const char *name)
+static void cmd_reinit(void)
 {
-    *flag = value;
-    Diag_Printf("%s %s\r\n", name, value ? "ON" : "OFF");
+    tts.mlx.ready = 0;
+    Diag_Printf("re-init w nastepnym cyklu\r\n");
+}
+
+static void cmd_help(void);
+
+static const struct {
+    char key;
+    const char *help;
+    void (*run)(void);
+} commands[] = {
+    { 'h', "lista komend",                                 cmd_help },
+    { 'p', "ping -> pong",                                 cmd_ping },
+    { 'i', "info o MCU (banner)",                          print_banner },
+    { 's', "skan I2C2",                                    i2c_scan },
+    { 'd', "raport stanu plytki (VDD, MCU, czujnik, CAN)", print_status },
+    { 'a', "auto-raport stanu co 10 s wlacz/wylacz",       cmd_auto_report },
+    { 't', "self-test czujnika",                           self_test },
+    { 'f', "tabela 4x16 temperatur + strefy",              print_frame_table },
+    { 'x', "zrzut maszynowy dla tools/tts_check.py",       print_export },
+    { 'c', "rejestry cfg/trim czujnika",                   cmd_registers },
+    { 'r', "ponowny init czujnika",                        cmd_reinit },
+    { 'q', "heartbeat wylacz",                             cmd_heartbeat_off },
+    { 'n', "heartbeat wlacz",                              cmd_heartbeat_on },
+    { 'v', "strumien klatek wlacz",                        cmd_stream_on },
+    { 'w', "strumien klatek wylacz",                       cmd_stream_off },
+};
+
+static void cmd_help(void)
+{
+    Diag_Printf("Komendy:\r\n");
+    for (unsigned i = 0; i < ARRAY_SIZE(commands); i++) {
+        Diag_Printf("  %c  %s\r\n", commands[i].key, commands[i].help);
+    }
 }
 
 static void handle_command(uint8_t c)
 {
-    switch (c) {
-    case 'p': Diag_Printf("pong (uptime %lu ms)\r\n", HAL_GetTick()); break;
-    case 'i': print_banner(); break;
-    case 's': i2c_scan(); break;
-    case 'd': print_status(); break;
-    case 'a': set_flag(&status_auto, !status_auto, "auto-raport"); break;
-    case 't': self_test(); break;
-    case 'f': print_frame_table(); break;
-    case 'x': print_export(); break;
-    case 'c': print_registers(); break;
-    case 'r': tts.mlx.ready = 0; Diag_Printf("re-init w nastepnym cyklu\r\n"); break;
-    case 'q': set_flag(&heartbeat_on, 0, "heartbeat"); break;
-    case 'n': set_flag(&heartbeat_on, 1, "heartbeat"); break;
-    case 'v': set_flag(&stream_on, 1, "stream"); break;
-    case 'w': set_flag(&stream_on, 0, "stream"); break;
-    case 'h': case '?': print_help(); break;
-    case '\r': case '\n': case ' ': break;
-    default:
-        Diag_Printf("? nieznana komenda '%c' (h=help)\r\n", (c >= 32 && c < 127) ? c : '.');
-        break;
+    if (c == '\r' || c == '\n' || c == ' ') return;
+    if (c == '?') c = 'h';
+
+    for (unsigned i = 0; i < ARRAY_SIZE(commands); i++) {
+        if (commands[i].key == c) {
+            commands[i].run();
+            return;
+        }
     }
+    Diag_Printf("? nieznana komenda '%c' (h=help)\r\n", (c >= 32 && c < 127) ? c : '.');
 }
 
 /* ------------------------------------------------------------------ */
@@ -544,19 +511,19 @@ void Diag_Init(void)
 
 void Diag_Boot(void)
 {
-    adc_init();
+    McuMonitor_Init();
     Diag_Printf("[ OK ] Peripherals init (GPIO/FDCAN/I2C2/LPTIM1/TIM1/USART5)\r\n");
     i2c_scan();
     self_test();
-    next_status = HAL_GetTick();
+    next_auto_report = HAL_GetTick();
 }
 
 void Diag_AfterCycle(void)
 {
-    if (heartbeat_on) print_heartbeat();
-    if (stream_on) print_stream();
-    if (status_auto && (int32_t)(HAL_GetTick() - next_status) >= 0) {
-        next_status = HAL_GetTick() + STATUS_PERIOD_MS;
+    if (heartbeat_enabled) print_heartbeat();
+    if (stream_enabled) print_stream();
+    if (auto_report_enabled && (int32_t)(HAL_GetTick() - next_auto_report) >= 0) {
+        next_auto_report = HAL_GetTick() + AUTO_REPORT_PERIOD_MS;
         print_status();
     }
 }
