@@ -13,5 +13,11 @@ _deps
 CMakeUserPresets.json
 build
 mx.scratch
+
 #Python
 __pycache__/
+*.pyc
+.venv/
+
+#Editor (per-user)
+cmake/.vscode/
