@@ -221,6 +221,19 @@ At the end the script prints `WYNIK: PASS/FAIL` (result) and exits with code 1 o
 - **WARN for CAN on the desk is normal.** Without a second node nobody acknowledges the frames and the controller goes ERROR-PASSIVE. In the car run the test with `--can`.
 - **The script parses text from `diag.c`.** After changing firmware messages, the parsing in the script has to be updated too.
 
+## Sensor supply (2.6 V) and I2C levels
+
+The sensor runs from **2.6 V**, while the MCU and the I2C pull-ups run from **3.3 V**. This is correct and needs no level shifter.
+Checked against the Melexis MLX90621 datasheet (rev. 3.0, 15 September 2016):
+
+| Item on the board (PCB v3.0) | Datasheet |
+|---|---|
+| IC2 = MLX90621**ESF-BAB**, the "B" variant is calibrated for 2.6 V | "B = 2.6V" supply option; VDD 2.5…3.3 V, best performance at 2.6 V. Above 2.7 V an extra VDD compensation would be needed, so at 2.6 V the firmware does not need it |
+| U2 MIC5306-2.6 LDO (from +3V3) → F4 → FB3 ferrite → sensor VDD; C48 22 µF at the LDO, C17 100 nF at the sensor | 100 nF ceramic close to VDD/VSS recommended (section 12) |
+| R5/R6 4.7 kΩ pull-ups on SDA/SCL to **+3V3** | Section 11.1: the sensor may be supplied from 2.6 V (or even be unpowered) "with the I2C connection running at supply voltage of the MCU", MCU VDD = 2.5…5 V |
+| 3.3 V logic high at the sensor | VIH ≥ 0.7·VDD = 1.82 V at 2.6 V |
+| Sensor pulling SDA low | VOL ≤ 0.6 V at 6 mA. Here the pull-up current is only ~0.7 mA, so the low level stays well below the STM32 VIL (0.3·3.3 V ≈ 1 V) |
+
 ## Clock: why HSE is not used
 
 The firmware runs from the internal **HSI (16 MHz)** even though the board has an external oscillator.
@@ -287,5 +300,4 @@ on the desk it works, but in the car (temperature near the tire, more nodes) it 
 ## Known limitations
 
 - The clock comes from the internal HSI (±1%), because the 32 MHz TCXO (Y1) cannot drive PC14 on PCB v3.0. See [Clock](#clock-why-hse-is-not-used).
-- The I2C pull-ups go to 3.3 V, while the sensor is supplied from 2.6 V. To be verified against the datasheet.
 - No watchdog (IWDG).
