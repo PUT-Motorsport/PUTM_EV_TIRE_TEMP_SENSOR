@@ -7,6 +7,7 @@ Tire Temp Sensor v3.0 - narzedzie testowe po UART (VCP ST-Link, 115200 8N1).
   python3 tools/tts_check.py check --can     # plytka w aucie: wymagaj ACK na CAN
   python3 tools/tts_check.py monitor         # podglad 4x16 na zywo w terminalu
   python3 tools/tts_check.py dump -o ee.bin  # zapis EEPROM czujnika do pliku
+  python3 tools/tts_check.py wdg             # test watchdoga: plytka ma sie sama zresetowac
 
 Test "math" przelicza Ta i To ze zrzutu EEPROM + surowej klatki niezaleznie
 od firmware (wzory z datasheetu MLX90621, double) i porownuje z plytka.
@@ -221,7 +222,8 @@ def run_check(b, args):
 
     print("\n== I2C ==")
     scan = b.cmd_until("s", "->", timeout=5)
-    found = " ".join(scan)
+    # only the "I2C2 scan:" line lists devices; the "->" line always names 0x50/0x60 as expected
+    found = " ".join(ln for ln in scan if ln.startswith("I2C2 scan:")).split()
     r.add("0x50" in found, "MLX90621 EEPROM odpowiada na 0x50")
     r.add("0x60" in found, "MLX90621 RAM odpowiada na 0x60")
 
@@ -269,27 +271,35 @@ def run_check(b, args):
 
     print("\n== Poprawnosc obliczen (firmware vs niezalezny wzor) ==")
     time.sleep(1.2)  # nowa klatka po self-tescie
-    x = get_export(b)
+    for _ in range(3):  # a frame from a cycle where the sensor failed cannot be checked
+        x = get_export(b)
+        if x["stat"][0] == "OK":
+            break
+        time.sleep(1.0)
     print(f"    {DIM}status={x['stat']} cfg=0x{x['cfg']:04X} PTAT={x['raw'][64]} CP={x['raw'][65]}{RST}")
-    ta_ref, to_ref = ref_calc(x["ee"], x["raw"], x["cfg"])
-    dta = abs(ta_ref - x["ta"])
-    r.add(dta < 0.02, "Ta zgodne z wzorem", f"plytka {x['ta']:.2f} C, PC {ta_ref:.3f} C, diff {dta:.3f}")
-    diffs = [abs(a - b2) for a, b2 in zip(to_ref, x["to"]) if not math.isnan(b2)]
-    mx = max(diffs) if diffs else float("inf")
-    r.add(len(diffs) == 64 and mx < 0.05, "To 64 pikseli zgodne z wzorem", f"max diff {mx:.3f} C, waznych {len(diffs)}/64")
-    zref = ref_zones(x["to"])
-    zd = max(abs(a - b2) for a, b2 in zip(zref, x["zones"]))
-    r.add(zd < 0.02, "Strefy (mediana + filtr zimnych pikseli) zgodne", f"max diff {zd:.3f} C")
-    # strefy przychodza z dokladnoscia 0.01 C, wiec wartosc wypisana jako x.50
-    # mogla byc w firmware x.497 albo x.503 - wtedy dopuszczamy oba bajty
-    can_ok = all(c == can_byte(z) or (not math.isnan(z) and c in (can_byte(z - 0.005), can_byte(z + 0.005)))
-                 for z, c in zip(x["zones"], x["canb"]))
-    r.add(can_ok, "Bajty CAN = zaokraglone strefy", f"{x['canb']}")
-    r.add(-20 < x["ta"] < 85, "Ta (temp. czujnika) sensowna", f"{x['ta']:.1f} C")
-    valid = [t for t in x["to"] if not math.isnan(t)]
-    if valid:
-        r.add(max(valid) - min(valid) < 30, "Rozrzut pikseli < 30 C (scena przy biurku)",
-              f"min {min(valid):.1f} max {max(valid):.1f}", warn=True)
+    valid = []
+    if x["stat"][0] != "OK":
+        r.add(False, "Obliczenia: klatka z poprawnym odczytem czujnika", f"status czujnika {x['stat'][0]} w 3 probach")
+    else:
+        ta_ref, to_ref = ref_calc(x["ee"], x["raw"], x["cfg"])
+        dta = abs(ta_ref - x["ta"])
+        r.add(dta < 0.02, "Ta zgodne z wzorem", f"plytka {x['ta']:.2f} C, PC {ta_ref:.3f} C, diff {dta:.3f}")
+        diffs = [abs(a - b2) for a, b2 in zip(to_ref, x["to"]) if not math.isnan(b2)]
+        mx = max(diffs) if diffs else float("inf")
+        r.add(len(diffs) == 64 and mx < 0.05, "To 64 pikseli zgodne z wzorem", f"max diff {mx:.3f} C, waznych {len(diffs)}/64")
+        zref = ref_zones(x["to"])
+        zd = max(abs(a - b2) for a, b2 in zip(zref, x["zones"]))
+        r.add(zd < 0.02, "Strefy (mediana + filtr zimnych pikseli) zgodne", f"max diff {zd:.3f} C")
+        # strefy przychodza z dokladnoscia 0.01 C, wiec wartosc wypisana jako x.50
+        # mogla byc w firmware x.497 albo x.503 - wtedy dopuszczamy oba bajty
+        can_ok = all(c == can_byte(z) or (not math.isnan(z) and c in (can_byte(z - 0.005), can_byte(z + 0.005)))
+                     for z, c in zip(x["zones"], x["canb"]))
+        r.add(can_ok, "Bajty CAN = zaokraglone strefy", f"{x['canb']}")
+        r.add(-20 < x["ta"] < 85, "Ta (temp. czujnika) sensowna", f"{x['ta']:.1f} C")
+        valid = [t for t in x["to"] if not math.isnan(t)]
+        if valid:
+            r.add(max(valid) - min(valid) < 30, "Rozrzut pikseli < 30 C (scena przy biurku)",
+                  f"min {min(valid):.1f} max {max(valid):.1f}", warn=True)
 
     print(f"\n== Stabilnosc ({args.samples} cykli) ==")
     b.send("n")
@@ -310,12 +320,17 @@ def run_check(b, args):
     r.add(all(abs(d - PERIOD_MS) <= 20 for d in dts), f"Okres petli {PERIOD_MS} ms +-20", f"{dts}")
     r.add(all(h["sens"] == "OK" for h in hb), "Czujnik OK w kazdym cyklu")
     r.add(max(h["cyc"] for h in hb) < PERIOD_MS // 2, "Czas obliczen < 50% okresu", f"max {max(h['cyc'] for h in hb)} ms")
-    noise = max(statistics.pstdev([h["zones"][z] for h in hb]) for z in range(8))
-    r.add(noise < 0.5, "Szum stref (odch. std.) < 0.5 C przy statycznej scenie", f"max {noise:.2f} C", warn=True)
+    # Zones are NaN in cycles where the sensor failed; that is already a FAIL above.
+    per_zone = [[h["zones"][z] for h in hb if not math.isnan(h["zones"][z])] for z in range(8)]
+    if all(len(v) >= 2 for v in per_zone):
+        noise = max(statistics.pstdev(v) for v in per_zone)
+        r.add(noise < 0.5, "Szum stref (odch. std.) < 0.5 C przy statycznej scenie", f"max {noise:.2f} C", warn=True)
+    else:
+        r.add(False, "Szum stref (odch. std.) < 0.5 C przy statycznej scenie", "za malo poprawnych cykli", warn=True)
     r.add(all(h["can_ok"] for h in hb), "CAN Send() przyjmuje ramki do kolejki",
           "bez ACK retransmisja zapelnia TX FIFO - patrz ACK wyzej", warn=not args.can)
 
-    if args.warm:
+    if args.warm and valid:
         print("\n== Reakcja na cieplo ==")
         base = max(valid)
         input(f"    Przyloz dlon ~5 cm przed czujnik i nacisnij Enter (teraz max {base:.1f} C)...")
@@ -328,6 +343,43 @@ def run_check(b, args):
         b.send("q")
         r.add(peak - base > 3, "Czujnik widzi cieplo dloni (+3 C)", f"{base:.1f} -> {peak:.1f} C")
 
+    b.send("n")
+    return r
+
+
+def run_wdg(b):
+    """Komenda '!' zawiesza plytke bez odswiezania IWDG; oczekiwany reset po ~4 s."""
+    r = Report()
+    b.send("q")
+    b.drain(0.5)
+    print("\n== Watchdog (IWDG) ==")
+    try:
+        b.cmd_until("!", "WDG test:", timeout=3)
+    except TimeoutError as e:
+        r.add(False, "Plytka przyjela komende '!'", str(e))
+        return r
+    t0 = time.time()
+    last_ms = 0
+    reset_line = warn_line = None
+    t_reset = None
+    for ln in b.lines(12):
+        m = re.match(r"WDG test: (\d+) ms", ln)
+        if m:
+            last_ms = int(m.group(1))
+        elif "PUTM EV TIRE TEMP SENSOR" in ln and t_reset is None:
+            t_reset = time.time() - t0
+        elif ln.startswith("Reset") and reset_line is None:
+            reset_line = ln
+        elif "reset wykonal watchdog" in ln:
+            warn_line = ln
+        elif ln.startswith("--- start petli"):
+            break
+    r.add(t_reset is not None, "Plytka zresetowala sie sama",
+          f"po ~{t_reset:.1f} s, ostatnie 'WDG test' {last_ms} ms" if t_reset else "brak bannera w 12 s")
+    if t_reset is not None:
+        r.add(3.0 <= t_reset <= 5.5, "Czas do resetu ~4 s (3.8..4.3 s +- opoznienie UART)", f"{t_reset:.1f} s")
+    r.add(reset_line is not None and "IWDG" in reset_line, "Przyczyna resetu = IWDG", reset_line or "brak linii Reset")
+    r.add(warn_line is not None, "Ostrzezenie po resecie przez watchdog", warn_line or "brak")
     b.send("n")
     return r
 
@@ -385,6 +437,7 @@ def main():
     sub.add_parser("monitor", help="podglad 4x16 na zywo")
     d = sub.add_parser("dump", help="zapis EEPROM czujnika")
     d.add_argument("-o", "--out", default="mlx90621_eeprom.bin")
+    sub.add_parser("wdg", help="test watchdoga (plytka sie zresetuje)")
     args = ap.parse_args()
     if args.cmd is None:
         args = ap.parse_args(["-p", args.port, "check"])
@@ -404,7 +457,7 @@ def main():
         b.send("n")
         print(f"EEPROM zapisany do {args.out} (cfg=0x{x['cfg']:04X})")
     else:
-        rep = run_check(b, args)
+        rep = run_wdg(b) if args.cmd == "wdg" else run_check(b, args)
         print()
         if rep.failed:
             print(f"{RED}WYNIK: FAIL{RST} - {len(rep.failed)} z {len(rep.rows)}: " + "; ".join(rep.failed))

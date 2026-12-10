@@ -28,6 +28,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <math.h>
+#include "tts_led.h"
+#include "tts_wdg.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -134,8 +136,17 @@ int main(void)
   MX_TIM1_Init();
   MX_USART5_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* Started first, so a hang during boot also resets the board.
+     Every boot step below takes well under the ~4 s timeout. */
+  TtsWdg_Start();
+  Diag_Printf("[ OK ] Watchdog IWDG ~%lu ms\r\n", (unsigned long)TTS_WDG_TIMEOUT_MS);
+
+  TtsLed_Init();   /* PB6..8 are left LOW by MX_GPIO_Init, i.e. LEDs on */
+  TtsLed_Test();
+  TtsWdg_Kick();
   tts.sensor_status = MLX_ERR_I2C;
   Diag_Boot();
+  TtsWdg_Kick();
 
   if (!TtsCan_Init()) {
     Diag_Printf("[FAIL] CAN driver init\r\n");
@@ -154,11 +165,14 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    /* Once per cycle: if the loop hangs anywhere, the IWDG resets the board. */
+    TtsWdg_Kick();
     const uint32_t cycle_start = HAL_GetTick();
 
     read_sensor();
     update_zones();
     TtsCan_SendZones(tts.zone_bytes);
+    TtsLed_Update(tts.sensor_status == MLX_OK);
 
     tts.cycle_ms = HAL_GetTick() - cycle_start;
     Diag_AfterCycle();
@@ -244,6 +258,7 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  TtsLed_Fault();
   Diag_Panic("Error_Handler - plytka zatrzymana");
   while (1)
   {

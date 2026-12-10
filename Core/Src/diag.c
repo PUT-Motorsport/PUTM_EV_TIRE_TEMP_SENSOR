@@ -12,6 +12,8 @@
 #include "i2c.h"
 #include "fdcan.h"
 #include "mcu_monitor.h"
+#include "tts_led.h"
+#include "tts_wdg.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -449,6 +451,29 @@ static void cmd_reinit(void)
     Diag_Printf("re-init w nastepnym cyklu\r\n");
 }
 
+static void cmd_led_test(void)
+{
+    Diag_Printf("LED test od gory: D6 OK -> D4 CAN OK -> D2 CAN ERR -> D5 ERR czujnika -> wszystkie\r\n");
+    TtsLed_Test();
+    Diag_Printf("LED test: koniec\r\n");
+}
+
+/* Hangs on purpose without refreshing the IWDG: the board must reset
+   after ~TTS_WDG_TIMEOUT_MS. Interrupts stay on, so the tick keeps counting. */
+static void cmd_wdg_test(void)
+{
+    Diag_Printf("WDG test: petla bez odswiezania watchdoga, reset za ~%lu ms\r\n",
+                (unsigned long)TTS_WDG_TIMEOUT_MS);
+    const uint32_t start = HAL_GetTick();
+    uint32_t next_print = start;
+    for (;;) {
+        if ((int32_t)(HAL_GetTick() - next_print) >= 0) {
+            Diag_Printf("WDG test: %lu ms\r\n", (unsigned long)(HAL_GetTick() - start));
+            next_print += 500U;
+        }
+    }
+}
+
 static void cmd_help(void);
 
 static const struct {
@@ -471,6 +496,8 @@ static const struct {
     { 'n', "heartbeat wlacz",                              cmd_heartbeat_on },
     { 'v', "strumien klatek wlacz",                        cmd_stream_on },
     { 'w', "strumien klatek wylacz",                       cmd_stream_off },
+    { 'l', "test diod LED (~1.5 s)",                       cmd_led_test },
+    { '!', "test watchdoga: zawiesza plytke, reset po ~4 s", cmd_wdg_test },
 };
 
 static void cmd_help(void)
@@ -513,7 +540,12 @@ void Diag_Boot(void)
 {
     McuMonitor_Init();
     Diag_Printf("[ OK ] Peripherals init (GPIO/FDCAN/I2C2/LPTIM1/TIM1/USART5)\r\n");
+    if (reset_flags & RCC_CSR_IWDGRSTF) {
+        Diag_Printf("[WARN] poprzedni reset wykonal watchdog (petla stanela na > %lu ms)\r\n",
+                    (unsigned long)TTS_WDG_TIMEOUT_MS);
+    }
     i2c_scan();
+    TtsWdg_Kick();
     self_test();
     next_auto_report = HAL_GetTick();
 }
@@ -535,7 +567,13 @@ void Diag_Delay(uint32_t ms)
     do {
         if (uart_ready()) {
             rx_irq_enable();
-            while (rx_get(&c)) handle_command(c);
+            /* Kick before and after: some commands block for ~1.5 s
+               (t, r, l), so a long one does not trip the IWDG. */
+            while (rx_get(&c)) {
+                TtsWdg_Kick();
+                handle_command(c);
+                TtsWdg_Kick();
+            }
         }
     } while (HAL_GetTick() - start < ms);
 }

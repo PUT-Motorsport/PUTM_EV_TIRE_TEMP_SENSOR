@@ -87,6 +87,9 @@ Every 1000 ms:
 - Every I2C transfer has a timeout, and the I2C peripheral is reset after an error.
 - After 3 failed measurements in a row the sensor is initialized again.
 - A sensor brown-out is detected by the cleared POR flag in its configuration.
+- **Watchdog (IWDG, ~4 s):** if the program hangs anywhere (main loop, boot, `Error_Handler`, HardFault),
+  the MCU resets itself. The next boot shows `Reset : IWDG` and `[WARN] poprzedni reset wykonal watchdog`.
+  See [Watchdog](#watchdog).
 
 ## Code structure
 
@@ -100,9 +103,66 @@ Every 1000 ms:
 | `Core/Src/mcu_monitor.c`, `Core/Inc/mcu_monitor.h` | MCU VDD and temperature measurement via the ADC |
 | `Core/Inc/main.h` | shared `tts` state and function declarations |
 | `Core/Src/usart.c` | `SWAP` bit in USART5 (see [Connection](#connection)) |
+| `Core/Src/tts_led.c`, `Core/Inc/tts_led.h` | status LEDs |
+| `Core/Src/tts_wdg.c`, `Core/Inc/tts_wdg.h` | watchdog (IWDG) |
 | `tools/tts_check.py` | PC test tool |
 
 Our own code lives in `USER CODE` blocks, so regenerating from CubeMX does not delete it.
+
+## Status LEDs
+
+The board has four LEDs in a column. The table lists them in the order they sit on the board, **top to bottom**.
+LED colours depend on what was fitted on a given board, so the functions are given by position and designator only.
+
+| Position | LED | Pin | Meaning |
+|---|---|---|---|
+| 1 (top) | D6 | PB8 | **blinks** (1 s on, 1 s off): the program is running and the sensor gives valid readings |
+| 2 | D4 | PB7 | **on**: the last CAN frame was acknowledged by another node (CAN OK) |
+| 3 | D2 | PB6 | **on**: CAN problem (no ACK, protocol error or bus-off) |
+| 4 (bottom) | D5 | PD3 | **on**: sensor error (I2C, brown-out/POR, out-of-range readings); the CAN frame then carries 255 |
+
+**After reset** the LEDs light one by one from the top (D6, D4, D2, D5), then all together for a moment, then go off.
+This takes about 1.5 s and shows that every LED is fitted correctly. The UART command `l` repeats the test.
+
+**Typical states**
+
+| What you see | Meaning |
+|---|---|
+| D6 blinks, D2 on, D4 and D5 off | normal on the desk: no second CAN node acknowledges the frames |
+| D6 blinks, D4 on, D2 and D5 off | normal in the car: sensor and CAN work |
+| D5 on, D6 does not blink | sensor not working: check its 2.6 V supply and soldering |
+| D5 and D2 on, the others off and nothing changes | firmware stopped (`Error_Handler` or HardFault); the cause is printed on the UART, a reset restarts the board |
+| no LED lights, not even the test after reset | no 3.3 V supply or the program did not start |
+
+**Hardware notes**
+
+- Every LED has its anode on +3V3 through 1k5, so it lights when its pin is LOW (sheet `LEDs.kicad_sch`).
+- The functions do not follow the net names on the schematic (`LED_OK`, `LED_ERR`, `ADRESS_INDICATOR_1/2`). They are assigned by position on the board.
+- PD3 is not in the CubeMX project (`.ioc`); `TtsLed_Init()` configures it.
+- The assignment is the `leds[]` table in `Core/Src/tts_led.c`.
+
+## Watchdog
+
+The independent watchdog (IWDG) runs from its own LSI oscillator (~32 kHz), so it works even if the main clock stops.
+
+- It is started at the very beginning of `USER CODE 2`, before the LED test and the sensor init, so a hang during boot is covered too.
+- The firmware refreshes it once per measurement cycle (start of the main loop), between boot steps,
+  and before and after every UART command (`t`, `r` and `l` block for up to ~1.5 s).
+- Timeout: `TTS_WDG_TIMEOUT_MS` = 4000 ms nominal. LSI tolerance (29.5…34 kHz) gives about 3.8…4.3 s.
+  The longest normal gap between refreshes is about 2.6 s (sensor re-init ~1.1 s + rest of the cycle + wait for the next 1 s slot).
+- After `Error_Handler` or HardFault the LEDs show the fault for ~4 s, then the board resets and starts again.
+  The cause stays on the UART; the next banner shows `Reset : IWDG`.
+- It is frozen while the debugger halts the core, so breakpoints do not reset the board.
+- It is set up with registers in `tts_wdg.c`, not in CubeMX. **Do not enable IWDG in the `.ioc` as well.**
+  Once started, it cannot be stopped until the next reset.
+
+**Testing it:** the UART command `!` hangs the firmware without refreshing the watchdog and prints the elapsed time every 0.5 s.
+After ~4 s the board must reset by itself and print the banner with `Reset : IWDG`. `tools/tts_check.py wdg` does this
+and checks the result. Do not use `!` in the car: no CAN frames are sent for ~5 s.
+
+What the watchdog does **not** cover: it resets the MCU only when the firmware stops running.
+CAN problems while the program runs (no ACK, BUS-OFF) are handled by the CAN code itself (bus-off recovery),
+and a board without power cannot reset itself.
 
 ## UART diagnostics
 
@@ -169,6 +229,8 @@ Send a **single character**, without Enter. Commands work while the board is run
 | `q` / `n` | heartbeat: off / on |
 | `v` / `w` | frame stream (`TA,` `TO,` `ZONES,` every second): on / off |
 | `x` | machine-readable dump of one frame for `tts_check.py` |
+| `l` | LED test: each LED in turn, then all together (~1.5 s) |
+| `!` | watchdog test: the board hangs on purpose and must reset itself after ~4 s ⚠️ |
 
 ⚠️ `t` and `r` re-initialize the sensor, which takes about 1 s, so one CAN frame is not sent.
 Better not to use them while driving. The other commands only affect what the board prints.
@@ -200,6 +262,7 @@ python tools/tts_check.py -p /dev/ttyACM0 check  # Linux
 | `check --warm` | also tests the reaction to the warmth of a hand |
 | `check --can` | board in the car: no ACK on CAN is a FAIL |
 | `check --samples 20` | longer stability test |
+| `wdg` | watchdog test: the board hangs on purpose (`!`) and must reset itself after ~4 s |
 | `monitor` | live colored 4×16 view (Ctrl+C to quit) |
 | `dump -o ee.bin` | save the sensor EEPROM to a file |
 
@@ -295,9 +358,9 @@ on the desk it works, but in the car (temperature near the tire, more nodes) it 
 | `sens=RANGE` | unrealistic readings, e.g. a damaged sensor EEPROM |
 | Zone = 255 on CAN | the sensor does not work or the zone has no valid pixels |
 | CAN: rising TEC, ERROR-PASSIVE | no second node or termination; in the car FORM/BIT errors may mean a clock problem (HSI, see [Clock](#clock-why-hse-is-not-used)) |
+| `Reset : IWDG`, `[WARN] poprzedni reset wykonal watchdog` | the program hung for > ~4 s and the watchdog reset it; read the UART output before the reset (`!!!` lines from `Error_Handler`/HardFault) |
 | `[WARN] CAN BUS-OFF` | BIT0/BIT1 errors: power and the isolated side of the transceiver, STBY level (PD0), wiring. The firmware restarts the controller by itself every 1…8 s |
 
 ## Known limitations
 
 - The clock comes from the internal HSI (±1%), because the 32 MHz TCXO (Y1) cannot drive PC14 on PCB v3.0. See [Clock](#clock-why-hse-is-not-used).
-- No watchdog (IWDG).

@@ -55,6 +55,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${PROJECT_SOURCE_DIR}/Core/Src/mcu_monitor.c
     ${PROJECT_SOURCE_DIR}/Core/Src/mlx90621.c
     ${PROJECT_SOURCE_DIR}/Core/Src/tts_can.cpp
+    ${PROJECT_SOURCE_DIR}/Core/Src/tts_led.c
+    ${PROJECT_SOURCE_DIR}/Core/Src/tts_wdg.c
     ${PROJECT_SOURCE_DIR}/Core/Src/tts_zones.c
  
 )
