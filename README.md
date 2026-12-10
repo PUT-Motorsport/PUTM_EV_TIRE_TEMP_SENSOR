@@ -2,6 +2,7 @@
 
 Firmware for a board that measures tire temperature without contact, using the **MLX90621** thermal camera (16×4 pixels),
 and sends the temperatures of 8 zones across the tire width on **CAN** every second.
+The car has four boards, one per wheel (FL, FR, RL, RR); each transmits on its own CAN ID (see [Wheel position](#wheel-position)).
 
 | | |
 |---|---|
@@ -74,13 +75,18 @@ Every 1000 ms:
 2. Convert to temperatures following the datasheet. Calibration coefficients from the sensor EEPROM are computed once at startup.
 3. Split the 16 columns into **8 zones** (2 columns × 4 rows). In each zone the median is computed,
    pixels more than 10 °C colder than it are rejected (background, tire edge), and the median is computed again.
-4. Send the CAN frame:
+4. Send the CAN frame of this board's wheel (`PUTM_CAN_M.dbc`, sender `TIRE_TEMPERATURE_SENSOR`):
 
-| ID | Name in DBC | Data |
-|---|---|---|
-| `0x02B` | `TireTemp_RR` | 8 bytes, byte *n* = zone *n+1* in °C (0…254), **255 = error or no measurement** |
+| Wheel | ID | Name in DBC | Signals |
+|---|---|---|---|
+| front left | `0x028` | `TireTemp_FL` | `tireTemp_FL_1` … `tireTemp_FL_8` |
+| front right | `0x029` | `TireTemp_FR` | `tireTemp_FR_1` … `tireTemp_FR_8` |
+| rear left | `0x02A` | `TireTemp_RL` | `tireTemp_RL_1` … `tireTemp_RL_8` |
+| rear right | `0x02B` | `TireTemp_RR` | `tireTemp_RR_1` … `tireTemp_RR_8` |
 
-> The wheel position is hard-coded as RR, so every board transmits on ID `0x2B`.
+All four frames have the same layout: 8 bytes, byte *n* = zone *n+1* in °C (0…254), **255 = error or no measurement**.
+
+> The wheel is chosen at build time, see [Wheel position](#wheel-position). The current code is set to **RR** (`0x02B`).
 
 **Fault tolerance**
 
@@ -108,6 +114,55 @@ Every 1000 ms:
 | `tools/tts_check.py` | PC test tool |
 
 Our own code lives in `USER CODE` blocks, so regenerating from CubeMX does not delete it.
+
+## Wheel position
+
+Each board is built for one wheel. The firmware is the same for all four apart from the wheel setting
+and the small per-wheel adjustments described below.
+
+### Selecting the wheel in code
+
+Everything is in `Core/Src/tts_can.cpp` (`XX` = `fl`, `fr`, `rl` or `rr`, `YY` the same in upper case):
+
+| Where | What to change |
+|---|---|
+| `TtsCan_Init()` | `status.id = PUTM_CAN_M_TIRE_TEMP_YY_FRAME_ID;` |
+| `send_frame()` | message type `PUTM_CAN_M_tire_temp_XX_t` and its fields `.tire_temp_XX_1` … `.tire_temp_XX_8` |
+
+The types and IDs come from the CAN library generated from the DBC (`Core/Inc/PUTM_EV_CAN_LIBRARY`),
+so the library must be at a version that contains all four `TIRE_TEMP_*` messages.
+
+### Per-wheel checklist
+
+1. Set the wheel in `tts_can.cpp` (table above) and make the wheel-specific changes.
+2. Build and flash (see [Quick start](#quick-start)).
+3. Check on the UART: the `d` report shows `CAN    : ID 0x02?` with the ID of the right wheel.
+4. Check on the bus (TSMaster / cangaroo) that the frame arrives with that ID and is decoded as `TireTemp_YY`.
+5. **Zone orientation:** warm one edge of the tire (or hold a hand at one edge of the sensor's view)
+   and note whether zone 1 is the inner or the outer edge. Left and right wheels are mirror images,
+   so the same mounting gives opposite order on the two sides of the car.
+6. Run `tools/tts_check.py check` and record the board in the table below.
+7. Label the board (and its connector) with the wheel.
+
+### Boards in the car
+
+Fill in when a board is assigned to a wheel. The UID is printed in the boot banner (`UID    :`) and by the `i` command.
+
+| Wheel | ID | Board UID | Zone 1 = inner / outer edge | Firmware (commit) | Notes |
+|---|---|---|---|---|---|
+| FL | `0x028` | | | | |
+| FR | `0x029` | | | | |
+| RL | `0x02A` | | | | |
+| RR | `0x02B` | | | | |
+
+### Wheel-specific changes
+
+List every change that differs between wheels here, so the four builds can be reproduced later:
+
+| Wheel | Change | File |
+|---|---|---|
+| all | CAN ID and message type (see above) | `Core/Src/tts_can.cpp` |
+| | | |
 
 ## Status LEDs
 
@@ -235,7 +290,7 @@ Send a **single character**, without Enter. Commands work while the board is run
 ⚠️ `t` and `r` re-initialize the sensor, which takes about 1 s, so one CAN frame is not sent.
 Better not to use them while driving. The other commands only affect what the board prints.
 
-- **What cannot be changed over UART:** the CAN frame ID, the measurement period, the emissivity or the wheel position. These need a code change.
+- **What cannot be changed over UART:** the CAN frame ID, the measurement period, the emissivity or the wheel position. These need a code change (see [Wheel position](#wheel-position)).
 - **Settings are not saved.** After reset the defaults return: heartbeat and auto-report on, stream off.
 
 > **Linux:** if you read the port with `cat`, first run `stty -F /dev/ttyACM0 115200 raw -echo`.
@@ -356,6 +411,7 @@ on the desk it works, but in the car (temperature near the tire, more nodes) it 
 | I2C scan: no devices | 2.6 V sensor supply, MLX90621 soldering, pull-ups R5/R6 |
 | `sens=POR` | voltage drop on the sensor; the firmware re-initializes it by itself |
 | `sens=RANGE` | unrealistic readings, e.g. a damaged sensor EEPROM |
+| Frame arrives with the wrong ID / wrong wheel in TSMaster | board built for another wheel: check the `d` report and [Wheel position](#wheel-position) |
 | Zone = 255 on CAN | the sensor does not work or the zone has no valid pixels |
 | CAN: rising TEC, ERROR-PASSIVE | no second node or termination; in the car FORM/BIT errors may mean a clock problem (HSI, see [Clock](#clock-why-hse-is-not-used)) |
 | `Reset : IWDG`, `[WARN] poprzedni reset wykonal watchdog` | the program hung for > ~4 s and the watchdog reset it; read the UART output before the reset (`!!!` lines from `Error_Handler`/HardFault) |
