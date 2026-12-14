@@ -7,6 +7,32 @@
 
 #include <algorithm>
 
+/* Wheel this board is built for: CMake option TTS_WHEEL = FL, FR, RL or RR
+   (default RR), passed as TTS_WHEEL_<wheel>. Selects the CAN ID and message type. */
+#if defined(TTS_WHEEL_FL)
+#define TTS_WHEEL_NAME     "FL"
+#define TTS_WHEEL_ID       PUTM_CAN_M_TIRE_TEMP_FL_FRAME_ID
+#define TTS_WHEEL_MSG      PUTM_CAN_M_tire_temp_fl_t
+#define TTS_WHEEL_FIELD(n) tire_temp_fl_##n
+#elif defined(TTS_WHEEL_FR)
+#define TTS_WHEEL_NAME     "FR"
+#define TTS_WHEEL_ID       PUTM_CAN_M_TIRE_TEMP_FR_FRAME_ID
+#define TTS_WHEEL_MSG      PUTM_CAN_M_tire_temp_fr_t
+#define TTS_WHEEL_FIELD(n) tire_temp_fr_##n
+#elif defined(TTS_WHEEL_RL)
+#define TTS_WHEEL_NAME     "RL"
+#define TTS_WHEEL_ID       PUTM_CAN_M_TIRE_TEMP_RL_FRAME_ID
+#define TTS_WHEEL_MSG      PUTM_CAN_M_tire_temp_rl_t
+#define TTS_WHEEL_FIELD(n) tire_temp_rl_##n
+#elif defined(TTS_WHEEL_RR)
+#define TTS_WHEEL_NAME     "RR"
+#define TTS_WHEEL_ID       PUTM_CAN_M_TIRE_TEMP_RR_FRAME_ID
+#define TTS_WHEEL_MSG      PUTM_CAN_M_tire_temp_rr_t
+#define TTS_WHEEL_FIELD(n) tire_temp_rr_##n
+#else
+#error "Wheel not selected: configure CMake with -DTTS_WHEEL=FL|FR|RL|RR"
+#endif
+
 namespace {
 
 /* ADM3057E STBY on PD0: low = normal mode, high = standby. */
@@ -115,15 +141,15 @@ void recover_from_bus_off()
 
 bool send_frame(const uint8_t *zone_bytes)
 {
-    const PUTM_CAN_M_tire_temp_rr_t msg = {
-        .tire_temp_rr_1 = zone_bytes[0],
-        .tire_temp_rr_2 = zone_bytes[1],
-        .tire_temp_rr_3 = zone_bytes[2],
-        .tire_temp_rr_4 = zone_bytes[3],
-        .tire_temp_rr_5 = zone_bytes[4],
-        .tire_temp_rr_6 = zone_bytes[5],
-        .tire_temp_rr_7 = zone_bytes[6],
-        .tire_temp_rr_8 = zone_bytes[7],
+    const TTS_WHEEL_MSG msg = {
+        .TTS_WHEEL_FIELD(1) = zone_bytes[0],
+        .TTS_WHEEL_FIELD(2) = zone_bytes[1],
+        .TTS_WHEEL_FIELD(3) = zone_bytes[2],
+        .TTS_WHEEL_FIELD(4) = zone_bytes[3],
+        .TTS_WHEEL_FIELD(5) = zone_bytes[4],
+        .TTS_WHEEL_FIELD(6) = zone_bytes[5],
+        .TTS_WHEEL_FIELD(7) = zone_bytes[6],
+        .TTS_WHEEL_FIELD(8) = zone_bytes[7],
     };
     return can_m.Send(status.id, msg);
 }
@@ -134,7 +160,7 @@ extern "C" {
 
 int TtsCan_Init(void)
 {
-    status.id = PUTM_CAN_M_TIRE_TEMP_RR_FRAME_ID;
+    status.id = TTS_WHEEL_ID;
     enable_transceiver();
     return can_m.Init(&hfdcan1) ? 1 : 0;
 }
@@ -157,6 +183,11 @@ const tts_can_status_t *TtsCan_Status(void)
 {
     refresh_status();
     return &status;
+}
+
+const char *TtsCan_WheelName(void)
+{
+    return TTS_WHEEL_NAME;
 }
 
 const char *TtsCan_ErrorName(uint8_t error)

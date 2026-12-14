@@ -26,6 +26,7 @@ except ImportError:
     sys.exit("Brak pyserial: pip install pyserial")
 
 DEFAULT_PORT = "/dev/serial/by-id/usb-STMicroelectronics_STLINK-V3_001800353438510634313939-if02"
+WHEEL_IDS = {"FL": 0x028, "FR": 0x029, "RL": 0x02A, "RR": 0x02B}   # PUTM_CAN_M.dbc, TireTemp_*
 PERIOD_MS = 1000
 ROWS, COLS = 4, 16
 
@@ -216,7 +217,7 @@ def run_check(b, args):
 
     info = b.cmd_until("i", "Komendy", timeout=3)
     for ln in info:
-        if ln.startswith(("MCU", "Clocks", "Reset", "UID", "build")):
+        if ln.startswith(("MCU", "Clocks", "Reset", "UID", "Kolo", "build")):
             print(f"    {DIM}{ln}{RST}")
     r.add(any("DEVID 0x467" in ln for ln in info), "MCU = STM32G0B1/C1 (DEVID 0x467)")
 
@@ -241,6 +242,16 @@ def run_check(b, args):
     m = re.search(r"VDD (\d+\.\d+) V", txt)
     vdd = float(m.group(1)) if m else float("nan")
     r.add(3.13 <= vdd <= 3.47, "VDD 3.3 V +-5%", f"{vdd:.2f} V")
+    m = re.search(r"CAN    : ID (0x[0-9A-Fa-f]+)(?: \((\w+)\))?", txt)
+    if args.wheel:
+        want_id = WHEEL_IDS[args.wheel]
+        got_id = int(m.group(1), 16) if m else None
+        got_wheel = m.group(2) if m else None
+        r.add(got_id == want_id and got_wheel in (None, args.wheel),
+              f"Kolo {args.wheel}: ramka CAN na ID 0x{want_id:03X}",
+              f"plytka: ID {m.group(1) if m else '?'} ({got_wheel or 'brak nazwy kola'})")
+    elif m:
+        print(f"    {DIM}CAN ID {m.group(1)} ({m.group(2) or '?'}); --wheel XX = sprawdz kolo{RST}")
     m = re.search(r"temp\. MCU (-?\d+\.\d+)", txt)
     tmcu = float(m.group(1)) if m else float("nan")
     r.add(-20 < tmcu < 85, "Temperatura MCU sensowna", f"{tmcu:.1f} C")
@@ -434,6 +445,7 @@ def main():
     c.add_argument("--samples", type=int, default=6, help="liczba cykli testu stabilnosci")
     c.add_argument("--warm", action="store_true", help="test reakcji na cieplo dloni")
     c.add_argument("--can", action="store_true", help="magistrala CAN podlaczona - wymagaj ACK od innego wezla")
+    c.add_argument("--wheel", choices=sorted(WHEEL_IDS), help="sprawdz, czy plytka nadaje jako to kolo (ID CAN)")
     sub.add_parser("monitor", help="podglad 4x16 na zywo")
     d = sub.add_parser("dump", help="zapis EEPROM czujnika")
     d.add_argument("-o", "--out", default="mlx90621_eeprom.bin")

@@ -162,6 +162,7 @@ static void print_banner(void)
     Diag_Printf("MCU    : DEVID 0x%03lX REV 0x%04lX, flash %lu kB\r\n",
                 HAL_GetDEVID(), HAL_GetREVID(), (unsigned long)(FLASH_SIZE / 1024U));
     Diag_Printf("UID    : %08lX-%08lX-%08lX\r\n", HAL_GetUIDw2(), HAL_GetUIDw1(), HAL_GetUIDw0());
+    Diag_Printf("Kolo   : %s\r\n", TtsCan_WheelName());
     Diag_Printf("Clocks : SYSCLK %lu Hz, HCLK %lu Hz, PCLK %lu Hz\r\n",
                 HAL_RCC_GetSysClockFreq(), HAL_RCC_GetHCLKFreq(), HAL_RCC_GetPCLK1Freq());
     print_reset_cause();
@@ -338,7 +339,7 @@ static void status_can(void)
 
     Diag_Printf("STREFY :");
     for (int z = 0; z < TTS_ZONES; z++) Diag_Printf(" %s", fmt_temp(tts.zones[z], text));
-    Diag_Printf("\r\nCAN    : ID 0x%03X [", can->id);
+    Diag_Printf("\r\nCAN    : ID 0x%03X (%s) [", can->id, TtsCan_WheelName());
     for (int z = 0; z < TTS_ZONES; z++) Diag_Printf("%u%s", tts.zone_bytes[z], z < TTS_ZONES - 1 ? " " : "");
     Diag_Printf("], tx ok %lu fail %lu\r\n", can->tx_ok, can->tx_fail);
     Diag_Printf("         stan %s, TEC %lu, REC %lu, ostatni blad %s, wolne TX FIFO %lu\r\n",

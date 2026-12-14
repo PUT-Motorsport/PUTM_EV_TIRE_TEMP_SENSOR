@@ -34,6 +34,9 @@ const tts_can_status_t *TtsCan_Status(void);
 
 const char *TtsCan_ErrorName(uint8_t error);
 
+/* "FL", "FR", "RL" or "RR", chosen at build time (CMake option TTS_WHEEL). */
+const char *TtsCan_WheelName(void);
+
 #ifdef __cplusplus
 }
 #endif

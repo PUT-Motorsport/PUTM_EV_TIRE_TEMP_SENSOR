@@ -74,8 +74,17 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 
 # Add project symbols (macros)
+# Wheel this board is built for: selects the CAN ID and message (Core/Src/tts_can.cpp).
+set(TTS_WHEEL "RR" CACHE STRING "Wheel position: FL, FR, RL or RR")
+set_property(CACHE TTS_WHEEL PROPERTY STRINGS FL FR RL RR)
+if(NOT TTS_WHEEL MATCHES "^(FL|FR|RL|RR)$")
+    message(FATAL_ERROR "TTS_WHEEL must be FL, FR, RL or RR (got '${TTS_WHEEL}')")
+endif()
+message("Wheel: " ${TTS_WHEEL})
+
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
+    TTS_WHEEL_${TTS_WHEEL}=1
 )
 # Remove wrong libob.a library dependency when using cpp files
 #list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)

@@ -86,7 +86,7 @@ Every 1000 ms:
 
 All four frames have the same layout: 8 bytes, byte *n* = zone *n+1* in °C (0…254), **255 = error or no measurement**.
 
-> The wheel is chosen at build time, see [Wheel position](#wheel-position). The current code is set to **RR** (`0x02B`).
+> The wheel is chosen at build time, see [Wheel position](#wheel-position). Without the option the build is **RR** (`0x02B`).
 
 **Fault tolerance**
 
@@ -120,28 +120,35 @@ Our own code lives in `USER CODE` blocks, so regenerating from CubeMX does not d
 Each board is built for one wheel. The firmware is the same for all four apart from the wheel setting
 and the small per-wheel adjustments described below.
 
-### Selecting the wheel in code
+### Selecting the wheel
 
-Everything is in `Core/Src/tts_can.cpp` (`XX` = `fl`, `fr`, `rl` or `rr`, `YY` the same in upper case):
+The wheel is a CMake option, `TTS_WHEEL` = `FL`, `FR`, `RL` or `RR` (default `RR`).
+Build each wheel in its own directory, so the builds do not overwrite each other:
 
-| Where | What to change |
-|---|---|
-| `TtsCan_Init()` | `status.id = PUTM_CAN_M_TIRE_TEMP_YY_FRAME_ID;` |
-| `send_frame()` | message type `PUTM_CAN_M_tire_temp_XX_t` and its fields `.tire_temp_XX_1` … `.tire_temp_XX_8` |
+```bash
+cube-cmake --preset Debug -B build/Debug-FR -DTTS_WHEEL=FR   # configure, once per wheel
+cube-cmake --build build/Debug-FR
+cube programmer -c port=SWD mode=UR -w build/Debug-FR/tire_temp_vs-code.elf -v -rst
+```
 
+`build/Debug` (plain `--preset Debug`) stays the RR build. CMake prints `Wheel: XX` when configuring.
+The option defines `TTS_WHEEL_XX`, and `Core/Src/tts_can.cpp` picks from it the CAN ID
+(`PUTM_CAN_M_TIRE_TEMP_XX_FRAME_ID`) and the message type `PUTM_CAN_M_tire_temp_xx_t`.
 The types and IDs come from the CAN library generated from the DBC (`Core/Inc/PUTM_EV_CAN_LIBRARY`),
 so the library must be at a version that contains all four `TIRE_TEMP_*` messages.
 
+The board prints its wheel in the boot banner (`Kolo   : FR`) and in the `d` report (`CAN    : ID 0x029 (FR)`).
+
 ### Per-wheel checklist
 
-1. Set the wheel in `tts_can.cpp` (table above) and make the wheel-specific changes.
+1. Build for the wheel (`-DTTS_WHEEL=XX`, see above) and make the wheel-specific changes.
 2. Build and flash (see [Quick start](#quick-start)).
 3. Check on the UART: the `d` report shows `CAN    : ID 0x02?` with the ID of the right wheel.
 4. Check on the bus (TSMaster / cangaroo) that the frame arrives with that ID and is decoded as `TireTemp_YY`.
 5. **Zone orientation:** warm one edge of the tire (or hold a hand at one edge of the sensor's view)
    and note whether zone 1 is the inner or the outer edge. Left and right wheels are mirror images,
    so the same mounting gives opposite order on the two sides of the car.
-6. Run `tools/tts_check.py check` and record the board in the table below.
+6. Run `tools/tts_check.py check --wheel XX` (also checks the CAN ID) and record the board in the table below.
 7. Label the board (and its connector) with the wheel.
 
 ### Boards in the car
@@ -151,7 +158,7 @@ Fill in when a board is assigned to a wheel. The UID is printed in the boot bann
 | Wheel | ID | Board UID | Zone 1 = inner / outer edge | Firmware (commit) | Notes |
 |---|---|---|---|---|---|
 | FL | `0x028` | | | | |
-| FR | `0x029` | | | | |
+| FR | `0x029` | `20383945-30315018-002A002A` | not checked yet | `d7060f0` + uncommitted wheel option (2026-12-14) | `tts_check --wheel FR`: PASS 22/22 on the desk |
 | RL | `0x02A` | | | | |
 | RR | `0x02B` | | | | |
 
@@ -161,7 +168,7 @@ List every change that differs between wheels here, so the four builds can be re
 
 | Wheel | Change | File |
 |---|---|---|
-| all | CAN ID and message type (see above) | `Core/Src/tts_can.cpp` |
+| all | CAN ID and message type, CMake option `TTS_WHEEL` (see above) | `CMakeLists.txt`, `Core/Src/tts_can.cpp` |
 | | | |
 
 ## Status LEDs
@@ -316,6 +323,7 @@ python tools/tts_check.py -p /dev/ttyACM0 check  # Linux
 | `check` | full test (default) |
 | `check --warm` | also tests the reaction to the warmth of a hand |
 | `check --can` | board in the car: no ACK on CAN is a FAIL |
+| `check --wheel FR` | also checks that the board transmits as that wheel (CAN ID) |
 | `check --samples 20` | longer stability test |
 | `wdg` | watchdog test: the board hangs on purpose (`!`) and must reset itself after ~4 s |
 | `monitor` | live colored 4×16 view (Ctrl+C to quit) |
