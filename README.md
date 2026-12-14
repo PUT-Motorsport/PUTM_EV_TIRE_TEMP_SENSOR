@@ -160,7 +160,7 @@ Fill in when a board is assigned to a wheel. The UID is printed in the boot bann
 | FL | `0x028` | `20383945-30315018-002B005B` | not checked yet | `3702178` (2026-12-14) | `tts_check --wheel FL`: PASS 22/22 on the desk; this board had low VDD and sensor POR resets on 2026-12-10, fine now (VDD 3.24 V) |
 | FR | `0x029` | `20383945-30315018-002A002A` | not checked yet | `d7060f0` + uncommitted wheel option (2026-12-14) | `tts_check --wheel FR`: PASS 22/22 on the desk |
 | RL | `0x02A` | `20383945-30315018-0008001A` | not checked yet | `fe5097e` (2026-12-14) | `tts_check --wheel RL`: 21/22 PASS on the desk, **FAIL: VDD 3.03 V** (IC1 TAR5S33 outputs 3.0 V; earlier brown-out resets, now stable). Fix IC1 before use in the car |
-| RR | `0x02B` | | | | |
+| RR | `0x02B` | `20383945-30315018-001E004B` | not checked yet | `ed7badd` (2026-12-14) | `tts_check --wheel RR`: PASS 22/22 on the desk. The first board tested; until 2026-12-14 it ran `671f7c4`, which sends the same CAN frame |
 
 ### Wheel-specific changes
 
